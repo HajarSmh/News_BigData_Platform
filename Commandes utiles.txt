@@ -1,0 +1,109 @@
+docker exec kafka kafka-topics --create \ --bootstrap-server localhost:9092 \  --topic news-articles \ --partitions 3 \ --replication-factor 1
+
+cd C:\Users\PC\Desktop\news-bigdata-platform
+venv\Scripts\activate
+cd scrapers
+
+→Scrapper Hespress
+python hespress_scraper.py
+
+python -c "
+import sys
+sys.path.insert(0, '.')
+from hespress_scraper import scrape_hespress
+from upload_minio import upload_articles_to_bronze
+
+articles = scrape_hespress(max_pages=1)
+print(f'Articles: {len(articles)}')
+if articles:
+    path = upload_articles_to_bronze(articles, 'hespress')
+    print(f'Upload OK: {path}')
+"
+
+→Scrapper Al Jazeera:
+python aljazeera_scraper.py
+
+python -c "
+import sys
+sys.path.insert(0, '.')
+from aljazeera_scraper import scrape_aljazeera
+from upload_minio import upload_articles_to_bronze
+
+articles = scrape_aljazeera(max_articles=20)
+print(f'Al Jazeera: {len(articles)} articles')
+if articles:
+    path = upload_articles_to_bronze(articles, 'aljazeera')
+    print(f'Upload OK: {path}')
+"
+
+→Scrapper BBC:
+python bbc_scraper.py
+
+python -c "
+import json, sys
+sys.path.insert(0, '.')
+from upload_minio import upload_articles_to_bronze
+
+with open('/tmp/bbc_articles.json', encoding='utf-8') as f:
+    articles = json.load(f)
+print(f'BBC: {len(articles)} articles')
+if articles:
+    path = upload_articles_to_bronze(articles, 'bbc')
+    print(f'Upload OK: {path}')
+"
+
+cd C:\Users\PC\Desktop\news-bigdata-platform
+Bronze → Silver :
+docker exec spark-master /opt/spark/bin/spark-submit --master local[*] --conf spark.jars.ivy=/tmp/ivy2 --packages org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262 --conf spark.hadoop.fs.s3a.endpoint=http://minio:9000 --conf spark.hadoop.fs.s3a.access.key=minioadmin --conf spark.hadoop.fs.s3a.secret.key=minioadmin123 --conf spark.hadoop.fs.s3a.path.style.access=true --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false /opt/spark/work-dir/bronze_to_silver.py
+
+Silver → Gold :
+docker exec spark-master /opt/spark/bin/spark-submit --master local[*] --conf spark.jars.ivy=/tmp/ivy2 --packages org.apache.hadoop:hadoop-aws:3.3.4,com.amazonaws:aws-java-sdk-bundle:1.12.262 --conf spark.hadoop.fs.s3a.endpoint=http://minio:9000 --conf spark.hadoop.fs.s3a.access.key=minioadmin --conf spark.hadoop.fs.s3a.secret.key=minioadmin123 --conf spark.hadoop.fs.s3a.path.style.access=true --conf spark.hadoop.fs.s3a.impl=org.apache.hadoop.fs.s3a.S3AFileSystem --conf spark.hadoop.fs.s3a.connection.ssl.enabled=false /opt/spark/work-dir/silver_to_gold.py
+
+Charger dans PostgreSQL :
+$env:POSTGRES_HOST="localhost"; $env:POSTGRES_USER="admin"; $env:POSTGRES_PASSWORD="admin123"; $env:POSTGRES_DB="news_warehouse"; $env:MINIO_ENDPOINT="http://localhost:9000"; $env:MINIO_ROOT_USER="minioadmin"; $env:MINIO_ROOT_PASSWORD="minioadmin123"; $env:MINIO_BUCKET="news-lake"; python warehouse/load_gold_to_pg.py
+
+docker exec postgres psql -U admin -d news_warehouse -c "SELECT COUNT(*) FROM news_dw.fact_articles;"
+
+python ai/generate_summaries.py
+python ai/view_summaries.py
+
+Verification
+1. Infrastructure — tous les conteneurs UP
+docker ps --format "table {{.Names}}\t{{.Status}}"
+
+2. MinIO — bucket et données présentes
+docker exec airflow-scheduler python3 -c "
+import boto3
+s3 = boto3.client('s3', endpoint_url='http://minio:9000', aws_access_key_id='minioadmin', aws_secret_access_key='minioadmin123')
+ for layer in ['bronze/', 'silver/', 'gold/']:
+     r = s3.list_objects_v2(Bucket='news-lake', Prefix=layer)
+     count = r.get('KeyCount', 0)
+     print(f'{layer}: {count} fichiers')
+"
+
+3. PostgreSQL — données chargées
+docker exec postgres psql -U admin -d news_warehouse -c "
+SELECT 'fact_articles' AS table_name, COUNT(*) FROM news_dw.fact_articles
+UNION ALL
+SELECT 'agg_articles_per_day', COUNT(*) FROM news_dw.agg_articles_per_day
+UNION ALL
+SELECT 'agg_keywords', COUNT(*) FROM news_dw.agg_keywords
+UNION ALL
+SELECT 'agg_articles_per_category', COUNT(*) FROM news_dw.agg_articles_per_category;
+"
+
+4. DAG 1 — news_batch_scraping success
+docker exec airflow-scheduler airflow dags trigger news_batch_scraping
+docker exec airflow-scheduler airflow tasks states-for-dag-run news_batch_scraping $(docker exec airflow-scheduler airflow dags list-runs -d news_batch_scraping --no-backfill -o plain | head -2 | tail -1 | awk '{print $3}')
+
+5. DAG 2 — news_full_pipeline success
+docker exec airflow-scheduler airflow dags trigger news_full_pipeline
+docker exec airflow-scheduler bash -c 'find /opt/airflow/logs -name "*.log" -path "*summary*" | sort -r | head -1 | xargs cat'
+
+6. Spark — cluster healthy
+docker exec airflow-scheduler curl -s http://spark-master:8080/json/ | python3 -c "import sys,json; d=json.load(sys.stdin); print(f'Workers: {d[\"aliveworkers\"]}, Cores: {d[\"cores\"]}, Memory: {d[\"memory\"]}MB')"
+
+7. Kafka — broker actif
+docker exec kafka kafka-topics --bootstrap-server localhost:9092 --list
+
+8. Grafana — accessible
